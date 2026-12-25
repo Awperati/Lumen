@@ -1,0 +1,11 @@
+<resources>
+    <style name="App" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorAccent">#FF0A84FF</item>
+        <item name="android:windowSplashScreenBackground">@color/bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">always</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <color name="bg">#FFFFFFFF</color>
+</resources>
