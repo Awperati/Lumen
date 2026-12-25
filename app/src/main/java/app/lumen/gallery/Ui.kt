@@ -260,6 +260,13 @@ class Segmented(c: Context, val names: List<String>, val icons: List<Int> = empt
         }
     }
 
+    /** Moves the highlight along with a finger. [p] may lie between two segments. */
+    fun follow(p: Float) {
+        anim?.cancel(); pos = p; invalidate()
+        val i = (p + .5f).toInt().coerceIn(0, names.size - 1)
+        if (i != index) { index = i; paintCells() }
+    }
+
     private fun paintCells() {
         for (i in 0 until row.childCount) {
             val cell = row.getChildAt(i) as LinearLayout
@@ -286,6 +293,8 @@ class MenuItem(val title: String, val icon: Int = 0, val red: Boolean = false, v
 /** Menus, alerts and text prompts, all drawn as glass over the current screen. */
 object Popup {
     private const val TAG_POPUP = 0x7f00aaaa
+
+    fun shown(host: FrameLayout) = (0 until host.childCount).any { host.getChildAt(it).getTag(TAG_POPUP) == true }
 
     fun dismiss(host: FrameLayout): Boolean {
         val v = (0 until host.childCount).map { host.getChildAt(it) }.lastOrNull { it.getTag(TAG_POPUP) == true && it.isEnabled } ?: return false
@@ -378,7 +387,9 @@ object Popup {
             scaleX = 1.12f; scaleY = 1.12f
             animate().scaleX(1f).scaleY(1f).setDuration(260).setInterpolator(Ui.ease).start()
         }
-        back.addView(g, lp(minOf(host.width - dp(56), dp(330)), WRAP, Gravity.CENTER))
+        // A screen that was only just added has no width yet; the window size stands in for it.
+        val room = if (host.width > 0) host.width else c.resources.displayMetrics.widthPixels
+        back.addView(g, lp(minOf(room - dp(56), dp(330)), WRAP, Gravity.CENTER))
         edit?.let { it.requestFocus(); it.postDelayed({ it.windowInsetsController?.show(WindowInsets.Type.ime()) }, 150) }
     }
 

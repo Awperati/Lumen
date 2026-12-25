@@ -7,8 +7,9 @@ import android.view.*
 import android.widget.OverScroller
 import java.util.BitSet
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
@@ -38,7 +39,7 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
     private val steps = intArrayOf(1, 3, 5, 9, 15)
     private var base = Store.prefs.getInt("cols", 3)
     private fun wide(w: Int, h: Int) = if (w > h) 2 else 1
-    private val levels get() = steps.map { it * wide(width, height) }
+    private var levels = steps
     private val cols get() = base * wide(width, height)
     private val gap = maxOf(2f, dp(1.4f))
     private var scroll = 0f
@@ -63,9 +64,15 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
     private var barAlpha = 0f; private var barGrab = false
     private var velocity = 0f; private var velAt = 0L; private var velPos = 0f
 
-    // Pinch state: the cell size under the fingers, and the item they are anchored to.
-    private var pinch = 0f; private var anchor = -1; private var ax = 0f; private var ay = 0f
+    // Pinch state: the cell size under the fingers, and the item they are anchored to. The anchor is stored as
+    // the point between the fingers plus an offset in cells, so that the photo stays exactly under them.
+    private var pinch = 0f; private var anchor = -1; private var fx = 0f; private var fy = 0f; private var ox = 0f; private var oy = 0f
+    private val ax get() = fx + ox * pinch
+    private val ay get() = fy + oy * pinch
     private var pinchAnim: ValueAnimator? = null
+    private var finger1 = -1; private var finger2 = -1; private var pinching = false
+    private var span0 = 0f; private var raw0 = 0f; private var pinchV = 0f; private var pinchT = 0L
+    private var flingAfter = 0; private var made = 0
 
     private fun cell(c: Int) = (width - gap * (c - 1)) / c
     private fun bandH() = (width - dp(32f)) * (if (mode == Mode.YEARS) .62f else .82f) + dp(14f)
@@ -77,6 +84,7 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         val off = if (keepId >= 0) scroll - rowTop(firstVisible() / cols) else 0f
         val sel = if (selecting) HashSet<Long>().also { h -> forSelected { h.add(set.id(it)) } } else null
         set = s
+        if (anchor >= s.size) dropPinch()
         if (mode != Mode.ALL) spans = Dates.spans(s, mode == Mode.MONTHS)
         if (sel != null) { selected.clear(); for (i in 0 until s.size) if (s.id(i) in sel) selected.set(i); onSelect(selected.cardinality()) }
         if (width > 0) {
@@ -141,6 +149,8 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
     }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        dropPinch()
+        levels = IntArray(steps.size) { steps[it] * wide(w, h) }
         if (atEnd) scroll = maxScroll()
         else if (ow > 0 && mode == Mode.ALL) {
             // Turning the phone keeps the same photos at the top.
@@ -162,16 +172,18 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         val now = System.nanoTime()
         if (now - velAt > 8_000_000) { velocity = abs(scroll - velPos) / ((now - velAt) / 1e9f); velAt = now; velPos = scroll }
         queue.begin()
+        made = Thumbs.made
         if (mode != Mode.ALL) drawBands(cv)
         else if (anchor >= 0) drawPinch(cv)
         else drawLevel(cv, cols, 1f, 0f, padTop - scroll, 255)
         // While flinging very fast the previews are enough; full thumbnails start as the list slows down.
         if (velocity > height * 7 && !scroller.isFinished) queue.begin()
         queue.commit()
+        if (Thumbs.made - made >= PREVIEWS) postInvalidateOnAnimation()
         drawBar(cv)
     }
 
-    private fun drawLevel(cv: Canvas, c: Int, s: Float, x0: Float, y0: Float, alpha: Int) {
+    private fun drawLevel(cv: Canvas, c: Int, s: Float, x0: Float, y0: Float, alpha: Int, load: Boolean = true) {
         val size = cell(c) * s; val step = size + gap * s
         val r0 = ((0 - y0) / step).toInt().coerceAtLeast(0)
         val r1 = ((height - y0) / step).toInt().coerceAtMost((set.size - 1) / c)
@@ -188,15 +200,15 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
                 if (left > width || left + size < 0) continue
                 if (i == hole) continue
                 dst.set(left, top, left + size, top + size)
-                drawCell(cv, i, tier, alpha, size)
+                drawCell(cv, i, tier, alpha, size, load)
             }
         }
     }
 
-    private fun drawCell(cv: Canvas, i: Int, tier: Int, alpha: Int, size: Float) {
+    private fun drawCell(cv: Canvas, i: Int, tier: Int, alpha: Int, size: Float, load: Boolean) {
         val key = set.key(i, tier)
         var b = Thumbs.get(key)
-        if (b == null) { queue.want(key, set.video(i)); b = Thumbs.any(key) }
+        if (b == null) { if (load) queue.want(key, set.video(i)); b = Thumbs.any(key, Thumbs.made - made < PREVIEWS) }
         if (b == null) {
             fillP.color = if (Ui.dark) 0xFF1A1A1C.toInt() else 0xFFEDEDF0.toInt(); fillP.alpha = alpha
             cv.drawRect(dst, fillP)
@@ -209,24 +221,26 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
             }
             cv.drawBitmap(b, null, dst, bmp)
         }
-        if (size < dp(56f)) { if (selecting && selected[i]) { fillP.color = Ui.accent; fillP.alpha = 110; cv.drawRect(dst, fillP) }; return }
+        if (size < dp(56f)) { if (selecting && selected[i]) { fillP.color = Ui.accent; fillP.alpha = 110 * alpha / 255; cv.drawRect(dst, fillP) }; return }
+        // Badges fade in with the cell size instead of popping up in the middle of a pinch.
+        val ink = (alpha * ((size - dp(56f)) / dp(20f)).coerceIn(0f, 1f)).toInt()
         val m = dp(6f)
         if (set.video(i)) {
-            txt.textSize = minOf(dp(12.5f), size * .13f); txt.textAlign = Paint.Align.RIGHT; txt.alpha = alpha
+            txt.textSize = minOf(dp(12.5f), size * .13f); txt.textAlign = Paint.Align.RIGHT; txt.alpha = ink
             cv.drawText(Dates.dur(set.dur(i)), dst.right - m, dst.bottom - m, txt)
         }
         if (set.fav(i)) {
             val h = minOf(dp(15f), size * .15f)
             heart.setBounds((dst.left + m).toInt(), (dst.bottom - m - h).toInt(), (dst.left + m + h).toInt(), (dst.bottom - m).toInt())
-            heart.alpha = alpha; heart.draw(cv)
+            heart.alpha = ink; heart.draw(cv)
         }
         if (selecting) {
             val on = selected[i]; val r = minOf(dp(11f), size * .12f); val cx = dst.right - m - r; val cy = dst.bottom - m - r
-            if (on) { fillP.color = 0x4DFFFFFF; cv.drawRect(dst, fillP); fillP.color = Ui.accent; cv.drawCircle(cx, cy, r, fillP) }
-            fillP.style = Paint.Style.STROKE; fillP.strokeWidth = dp(1.5f); fillP.color = Color.WHITE
+            if (on) { fillP.color = -1; fillP.alpha = 0x4D * alpha / 255; cv.drawRect(dst, fillP); fillP.color = Ui.accent; fillP.alpha = ink; cv.drawCircle(cx, cy, r, fillP) }
+            fillP.style = Paint.Style.STROKE; fillP.strokeWidth = dp(1.5f); fillP.color = Color.WHITE; fillP.alpha = ink
             if (on || !set.video(i)) cv.drawCircle(cx, cy, r, fillP)
             fillP.style = Paint.Style.FILL
-            if (on) { val q = r * .62f; check.setBounds((cx - q).toInt(), (cy - q).toInt(), (cx + q).toInt(), (cy + q).toInt()); check.draw(cv) }
+            if (on) { val q = r * .62f; check.setBounds((cx - q).toInt(), (cy - q).toInt(), (cx + q).toInt(), (cy + q).toInt()); check.alpha = ink; check.draw(cv) }
         }
     }
 
@@ -235,23 +249,25 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         var a = 0
         while (a < levels.size - 2 && cell(levels[a + 1]) > pinch) a++
         val big = levels[a]; val small = levels[a + 1]
-        val t = (ln(cell(big) / pinch) / ln(cell(big) / cell(small))).coerceIn(0f, 1f)   // 0 = big cells, 1 = small cells
-        drawAnchored(cv, small, 1f - t, 255)
+        // 0 = big cells, 1 = small cells; a little outside that range while a pinch stretches past the last level.
+        val t = ln(cell(big) / pinch) / ln(cell(big) / cell(small))
+        // Only the level the pinch is closest to loads full thumbnails. The other one is about to go away.
+        drawAnchored(cv, small, abs(1f - t), 255, t > .5f)
         val al = 1f - ((t - .15f) / .7f).coerceIn(0f, 1f)
-        if (al > 0f) drawAnchored(cv, big, t, (al * 255).toInt())
+        if (al > 0f) drawAnchored(cv, big, abs(t), (al * 255).toInt(), t <= .5f)
     }
 
-    private fun drawAnchored(cv: Canvas, c: Int, away: Float, alpha: Int) {
+    private fun drawAnchored(cv: Canvas, c: Int, away: Float, alpha: Int, load: Boolean) {
         val s = pinch / cell(c); val step = (cell(c) + gap) * s
         val k = anchor % c; val r = anchor / c; val w = 1f - away.coerceIn(0f, 1f)
-        val x = (1 - w) * (ax - k * step - pinch / 2)
+        val x = lerp(ax - k * step - pinch / 2, (width - c * step + gap * s) / 2, w)
         val natural = ay - pinch / 2 - r * step
         val rows = (set.size + c - 1) / c
         val full = padTop + padBottom + rows * (cell(c) + gap)
         // Where this level would have to scroll to, against how far it can scroll. The difference fades in as it settles.
         val wanted = padTop - (ay - cell(c) / 2 - r * (cell(c) + gap))
         val fix = wanted - wanted.coerceIn(0f, maxOf(0f, full - height))
-        drawLevel(cv, c, s, x, natural + w * fix, alpha)
+        drawLevel(cv, c, s, x, natural + w * fix, alpha, load)
     }
 
     private fun drawBands(cv: Canvas) {
@@ -321,41 +337,74 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         }
     }
 
-    private val scaler = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-            if (mode != Mode.ALL || set.size == 0) return false
-            removeCallbacks(hold)
-            pinchAnim?.cancel(); scroller.abortAnimation()
-            val i = itemAt(d.focusX, d.focusY).let { if (it < 0) set.size - 1 else it }
-            val r = rectOf(i, false) ?: return false
-            anchor = i; ax = r.centerX(); ay = r.centerY(); pinch = r.width()
-            return true
-        }
-        override fun onScale(d: ScaleGestureDetector): Boolean {
-            pinch = (pinch * d.scaleFactor.pow(1.15f)).coerceIn(cell(levels.last()) * .85f, cell(1) * 1.1f)
-            redraw(); return true
-        }
-        override fun onScaleEnd(d: ScaleGestureDetector) {
-            val was = levels.indexOf(cols).coerceAtLeast(0)
-            var best = levels.indices.minBy { abs(ln(cell(levels[it]) / pinch)) }
-            // A clear pinch in one direction should always move at least one step.
-            if (best == was) { val k = pinch / cell(cols); if (k > 1.18f && was > 0) best-- else if (k < .85f && was < levels.size - 1) best++ }
-            settle(levels[best])
-        }
-    }).apply { isQuickScaleEnabled = false }
+    /** Two fingers are down. Nothing moves until they do, and then it starts from where the grid is right now. */
+    private fun startPinch(e: MotionEvent) {
+        if (mode != Mode.ALL || set.size == 0 || held || barGrab || sweeping || pinching) return
+        finger1 = e.getPointerId(0); finger2 = e.getPointerId(1)
+        span0 = hypot(e.getX(1) - e.getX(0), e.getY(1) - e.getY(0)); raw0 = 0f
+    }
 
+    private fun movePinch(e: MotionEvent) {
+        val a = e.findPointerIndex(finger1); val b = e.findPointerIndex(finger2)
+        if (a < 0 || b < 0) return
+        val span = maxOf(1f, hypot(e.getX(b) - e.getX(a), e.getY(b) - e.getY(a)))
+        val x = (e.getX(a) + e.getX(b)) / 2; val y = (e.getY(a) + e.getY(b)) / 2
+        if (!pinching) {
+            if (abs(span - span0) < slop / 2f) return
+            if (anchor < 0) {
+                scroller.abortAnimation()
+                val i = itemAt(x, y).let { if (it < 0) set.size - 1 else it }
+                val s = cell(cols)
+                anchor = i; pinch = s; fx = x; fy = y
+                ox = ((i % cols) * (s + gap) + s / 2 - x) / s; oy = (rowTop(i / cols) - scroll + s / 2 - y) / s
+            } else {
+                // Caught while still settling: carry on from the size on screen.
+                pinchAnim?.let { pinchAnim = null; it.cancel() }
+                val cx = ax; val cy = ay
+                fx = x; fy = y; ox = (cx - x) / pinch; oy = (cy - y) / pinch
+            }
+            pinching = true; flingAfter = 0; span0 = span; raw0 = ln(pinch); pinchV = 0f; pinchT = e.eventTime
+            parent.requestDisallowInterceptTouchEvent(true)
+        }
+        val lo = ln(cell(levels.last())); val hi = ln(cell(levels.first()))
+        val raw = raw0 + ln(span / span0) * 1.15f
+        // Past the last level the grid gives way less and less, like a scroll past the end.
+        val at = if (raw < lo) lo - .16f * (1 - exp((raw - lo) / .5f)) else if (raw > hi) hi + .16f * (1 - exp((hi - raw) / .5f)) else raw
+        val dt = (e.eventTime - pinchT) / 1000f
+        if (dt > 0) { pinchV = lerp(pinchV, (at - ln(pinch)) / dt, .5f); pinchT = e.eventTime }
+        pinch = exp(at); fx = x; fy = y
+        redraw()
+    }
+
+    private fun endPinch(time: Long) {
+        finger1 = -1; finger2 = -1
+        if (!pinching) return
+        pinching = false
+        if (time - pinchT > 50) pinchV = 0f
+        // A quick pinch carries on in its direction, and a clear one always moves at least one step.
+        val goal = ln(pinch) + pinchV * .1f
+        val was = levels.indexOf(cols).coerceAtLeast(0)
+        var best = levels.indices.minBy { abs(ln(cell(levels[it])) - goal) }
+        if (best == was) { val k = goal - ln(cell(cols)); if (k > .16f && was > 0) best-- else if (k < -.16f && was < levels.size - 1) best++ }
+        settle(levels[best])
+    }
+
+    /** A damped spring that takes over the speed of the fingers, so letting go is not visible as a stop. */
     private fun settle(c: Int) {
-        pinchAnim = ValueAnimator.ofFloat(ln(pinch), ln(cell(c))).apply {
-            duration = 260; interpolator = Ui.ease
-            addUpdateListener { pinch = Math.E.toFloat().pow(it.animatedValue as Float); redraw() }
+        val to = ln(cell(c)); val d = ln(pinch) - to; val v = pinchV.coerceIn(-8f, 8f) + SPRING * d
+        pinchAnim = ValueAnimator.ofFloat(0f, .45f).apply {
+            duration = 450; interpolator = null
+            addUpdateListener { val t = it.animatedValue as Float; pinch = exp(to + (d + v * t) * exp(-SPRING * t)); redraw() }
             addListener(object : android.animation.AnimatorListenerAdapter() {
                 override fun onAnimationEnd(a: android.animation.Animator) {
                     if (pinchAnim !== a) return
+                    pinch = cell(c)
                     if (cols != c) tap()
                     base = c / wide(width, height); Store.prefs.edit().putInt("cols", base).apply()
                     scroll = (padTop - (ay - cell(c) / 2 - (anchor / c) * (cell(c) + gap))).coerceIn(0f, maxScroll())
                     atEnd = scroll >= maxScroll() - 1
                     anchor = -1; pinchAnim = null
+                    if (flingAfter != 0) { fling(flingAfter); flingAfter = 0 }
                     redraw()
                 }
             })
@@ -363,19 +412,35 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         }
     }
 
+    private fun dropPinch() { pinchAnim?.let { pinchAnim = null; it.cancel() }; anchor = -1; pinching = false; finger1 = -1; finger2 = -1; flingAfter = 0 }
+    private fun fling(v: Int) = scroller.fling(0, scroll.toInt(), 0, v, 0, 0, 0, maxScroll().roundToInt(), 0, dp(70))
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        scaler.onTouchEvent(e)
-        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) { removeCallbacks(hold); dragging = false; stopTap = true }
-        if (scaler.isInProgress || e.pointerCount > 1) { lastY = e.y; tracker?.clear(); return true }
+        if (e.pointerCount > 1) {
+            removeCallbacks(hold)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> { dragging = false; stopTap = true; if (e.pointerCount == 2) startPinch(e) }
+                MotionEvent.ACTION_MOVE -> movePinch(e)
+                MotionEvent.ACTION_CANCEL -> endPinch(e.eventTime)
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val up = e.getPointerId(e.actionIndex)
+                    if (up == finger1 || up == finger2) endPinch(e.eventTime)
+                    // The finger that stays down has to move on purpose before it scrolls.
+                    val rest = if (e.actionIndex == 0) 1 else 0
+                    downX = e.getX(rest); downY = e.getY(rest); lastY = downY; pinchT = e.eventTime
+                }
+            }
+            tracker?.clear(); return true
+        }
         val t = tracker ?: VelocityTracker.obtain().also { tracker = it }
         t.addMovement(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x; downY = e.y; lastY = e.y; dragging = false; held = false; sweeping = false
-                stopTap = !scroller.isFinished
+                stopTap = !scroller.isFinished || anchor >= 0
                 scroller.abortAnimation()
                 barGrab = barAlpha > .2f && e.x > width - dp(34f) && abs(e.y - barY() - dp(23f)) < dp(44f)
-                if (barGrab) { tap(); parent.requestDisallowInterceptTouchEvent(true) } else postDelayed(hold, 380)
+                if (barGrab) { tap(); parent.requestDisallowInterceptTouchEvent(true) } else if (anchor < 0) postDelayed(hold, 380)
                 redraw()
             }
             MotionEvent.ACTION_MOVE -> {
@@ -394,6 +459,7 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
                 if (sweeping) sweep(e.x, e.y)
                 else if (dragging) {
                     var d = lastY - e.y; lastY = e.y
+                    if (anchor >= 0) { fy -= d; redraw(); return true }
                     if (scroll < 0 || scroll > maxScroll()) d *= .42f
                     scroll += d
                     if (abs(d) > 1) onScrolled(d > 0)
@@ -406,8 +472,9 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
                 if (dragging) {
                     t.computeCurrentVelocity(1000, maxFling.toFloat())
                     val v = -t.yVelocity; val max = maxScroll().roundToInt()
-                    if (scroll < 0 || scroll > max) scroller.springBack(0, scroll.toInt(), 0, 0, 0, max)
-                    else if (abs(v) > dp(60f)) scroller.fling(0, scroll.toInt(), 0, v.toInt(), 0, 0, 0, max, 0, dp(70))
+                    if (anchor >= 0) { if (abs(v) > dp(60f) && e.eventTime - pinchT > 200) flingAfter = v.toInt() }
+                    else if (scroll < 0 || scroll > max) scroller.springBack(0, scroll.toInt(), 0, 0, 0, max)
+                    else if (abs(v) > dp(60f) && e.eventTime - pinchT > 200) fling(v.toInt())
                 } else if (up && !held && !sweeping && !barGrab && !stopTap) click(e.x, e.y)
                 atEnd = scroll >= maxScroll() - 1
                 dragging = false; barGrab = false; sweeping = false
@@ -449,5 +516,12 @@ class Grid(c: Context, private val host: GlassHost) : View(c) {
         if (kick) { removeCallbacks(auto); postOnAnimation(auto) }
     }
 
-    override fun onDetachedFromWindow() { queue.clear(); super.onDetachedFromWindow() }
+    override fun onDetachedFromWindow() { dropPinch(); queue.clear(); super.onDetachedFromWindow() }
+
+    private companion object {
+        /** Stiffness of the spring that ends a pinch. */
+        const val SPRING = 19f
+        /** How many stored previews may be turned into pictures per frame; a dense level fills in over a few frames. */
+        const val PREVIEWS = 90
+    }
 }

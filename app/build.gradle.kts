@@ -8,8 +8,8 @@ android {
         applicationId = "app.lumen.gallery"
         minSdk = 34
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.1"
     }
 
     // No keystore is committed. Set LUMEN_KEYSTORE / LUMEN_KEYSTORE_PASSWORD / LUMEN_KEY_ALIAS to sign

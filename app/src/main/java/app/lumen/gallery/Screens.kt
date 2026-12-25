@@ -9,6 +9,7 @@ import android.view.*
 import android.view.inputmethod.EditorInfo
 import android.widget.*
 import java.util.Locale
+import kotlin.math.abs
 
 /** Fades the content out under the status bar and titles. */
 class Shade(c: Context, private val strong: Boolean = false) : View(c) {
@@ -84,6 +85,9 @@ class GridPane(val a: MainActivity, val host: Screen, private val title: String,
     fun back(): Boolean { if (!grid.selecting) return false; toggleSelect(); return true }
 
     fun visible(v: Boolean) { val x = if (v) View.VISIBLE else View.GONE; for (w in listOf(grid, shade, head, buttons, empty)) w.visibility = x }
+
+    /** Moves the grid and everything that floats above it sideways. */
+    fun slide(x: Float) { grid.translationX = x; shade.translationX = x; head.translationX = x; buttons.translationX = x; empty.translationX = x }
 
     /** Years and Months carry their own titles, and nothing can be selected there. */
     fun titled(on: Boolean) { val x = if (on) View.VISIBLE else View.GONE; head.visibility = x; buttons.visibility = x }
@@ -178,6 +182,7 @@ class Thumb(c: Context, private val r: Float) : View(c) {
     private var key = 0L; private var video = false; private val m = Matrix(); private val vis = Rect()
     private var last: Bitmap? = null; private var sh: BitmapShader? = null
     fun set(k: Long, v: Boolean) { key = k; video = v; invalidate() }
+    val blank get() = last == null
     override fun onDraw(c: Canvas) {
         if (key == 0L || !getGlobalVisibleRect(vis)) { drop(); p.shader = null; p.color = Ui.card; c.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), r, r, p); return }
         q.begin(); if (Thumbs.get(key) == null) q.want(key, video); q.commit()
@@ -231,12 +236,107 @@ class Home(a: MainActivity) : Screen(a) {
 
     private fun tab(i: Int) {
         if (i == tab) { if (i == 0) lib.grid.toEnd() else coll.smoothScrollTo(0, 0); return }
+        sliding?.let { sliding = null; it.cancel() }
         tab = i
-        lib.visible(i == 0)
-        coll.visibility = if (i == 1) View.VISIBLE else View.GONE; fade.visibility = coll.visibility
         if (i == 1) coll.fill()
+        place(i.toFloat()); rest()
+    }
+
+    // ---- sliding between the two tabs ----
+
+    /** 0 shows the library, 1 shows Collections, anything between shows a part of both. */
+    private var at = 0f
+    private var sliding: android.animation.ValueAnimator? = null
+    private var grabbed = false; private var decided = false; private var finger = 0
+    private var downX = 0f; private var downY = 0f; private var lastX = 0f
+    private var speed: VelocityTracker? = null
+    private val slop = ViewConfiguration.get(a).scaledTouchSlop
+
+    private fun place(p: Float) {
+        at = p
+        lib.slide(-width * p)
+        coll.translationX = width * (1 - p); fade.translationX = coll.translationX
+        if (p > 0f) coll.wake()
         touch()
     }
+
+    /** Hides the page that is out of sight, so that it draws nothing and loads nothing. */
+    private fun rest() {
+        lib.visible(tab == 0)
+        coll.visibility = if (tab == 1) View.VISIBLE else View.GONE; fade.visibility = coll.visibility
+        if (tab == 0 && lib.grid.mode != Grid.Mode.ALL) { lib.titled(false); showModes(true) }
+        touch()
+    }
+
+    private fun grab(x: Float) {
+        sliding?.let { sliding = null; it.cancel() }
+        grabbed = true; decided = true; lastX = x
+        if (modesShown) showModes(false)
+        coll.fill()
+        lib.visible(true); lib.titled(lib.grid.mode == Grid.Mode.ALL)
+        coll.visibility = View.VISIBLE; fade.visibility = View.VISIBLE
+        place(at)
+    }
+
+    private fun slideTo(to: Int, v: Float = 0f) {
+        grabbed = false
+        if (to == 1) coll.fill()
+        tab = to
+        val far = abs(to - at)
+        sliding = android.animation.ValueAnimator.ofFloat(at, to.toFloat()).apply {
+            // A quick flick arrives sooner.
+            duration = minOf(340f * far + 60f, if (abs(v) > 1f) 1800f * far * width / abs(v) else 400f).toLong().coerceIn(90, 400)
+            interpolator = Ui.ease
+            addUpdateListener { val p = it.animatedValue as Float; place(p); tabs.follow(p) }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(x: android.animation.Animator) { if (sliding === x) { sliding = null; place(to.toFloat()); tabs.follow(to.toFloat()); rest() } }
+            })
+            start()
+        }
+    }
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = e.x; downY = e.y; finger = e.getPointerId(0)
+                speed?.recycle(); speed = VelocityTracker.obtain().also { it.addMovement(e) }
+                decided = lib.grid.selecting || Popup.shown(this)
+                // Catch the pages while they are still moving.
+                if (!decided && sliding != null) { grab(e.x); return true }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> decided = true
+            MotionEvent.ACTION_MOVE -> if (!decided) {
+                speed?.addMovement(e)
+                val dx = e.x - downX; val dy = e.y - downY
+                if (abs(dx) > slop || abs(dy) > slop) {
+                    decided = true
+                    val open = if (tab == 0) dx < 0 else dx > 0 && !coll.rowCanMove(downY, dx)
+                    if (open && abs(dx) > abs(dy) * 1.3f && !Popup.shown(this)) { grab(e.x); return true }
+                }
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (!grabbed) return super.onTouchEvent(e)
+        speed?.addMovement(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val i = e.findPointerIndex(finger)
+                if (i >= 0) { val x = e.getX(i); val p = (at - (x - lastX) / width).coerceIn(0f, 1f); lastX = x; place(p); tabs.follow(p) }
+            }
+            MotionEvent.ACTION_POINTER_UP -> if (e.getPointerId(e.actionIndex) == finger) { val i = if (e.actionIndex == 0) 1 else 0; finger = e.getPointerId(i); lastX = e.getX(i) }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val v = speed?.run { computeCurrentVelocity(1000); getXVelocity(finger) } ?: 0f
+                slideTo(if (e.actionMasked == MotionEvent.ACTION_UP && abs(v) > dp(300f)) (if (v < 0) 1 else 0) else if (at > .5f) 1 else 0, v)
+                speed?.recycle(); speed = null
+            }
+        }
+        return true
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) { super.onSizeChanged(w, h, ow, oh); place(at) }
 
     override fun insets() {
         lib.insets()
@@ -252,7 +352,7 @@ class Home(a: MainActivity) : Screen(a) {
     override fun shown() { if (tab == 1) coll.fill() }
     override fun back(): Boolean {
         if (lib.back()) return true
-        if (tab == 1) { tabs.select(0); tab(0); return true }
+        if (tab == 1) { grab(0f); slideTo(0); return true }
         if (lib.grid.mode != Grid.Mode.ALL) { lib.grid.setMode(Grid.Mode.ALL); return true }
         return false
     }
@@ -266,6 +366,17 @@ class Collections(private val a: MainActivity, private val host: Screen) : Scrol
     init { isVerticalScrollBarEnabled = false; clipToPadding = false; addView(col) }
 
     override fun onScrollChanged(l: Int, t: Int, ol: Int, ot: Int) { super.onScrollChanged(l, t, ol, ot); refreshThumbs(col); host.touch() }
+    /** Draws the pictures that were off screen until now, while the page slides in. */
+    fun wake() = wake(col)
+    private fun wake(v: View) { if (v is Thumb) { if (v.blank) v.invalidate() } else if (v is ViewGroup) for (i in 0 until v.childCount) wake(v.getChildAt(i)) }
+
+    /** Whether the row of cards at height [y] can itself still scroll when the finger moves by [dx]. */
+    fun rowCanMove(y: Float, dx: Float): Boolean {
+        val at = y + scrollY - col.top
+        for (i in 0 until col.childCount) { val v = col.getChildAt(i); if (at >= v.top && at < v.bottom) return v is HorizontalScrollView && v.canScrollHorizontally(if (dx > 0) -1 else 1) }
+        return false
+    }
+
     private fun refreshThumbs(v: View) { if (v is Thumb) v.invalidate() else if (v is ViewGroup) for (i in 0 until v.childCount) refreshThumbs(v.getChildAt(i)) }
 
     fun fill() {

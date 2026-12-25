@@ -53,15 +53,19 @@ object Thumbs {
 
     fun get(key: Long): Bitmap? = cache.get(key)
 
+    /** Counts the previews unpacked so far, so that a view can limit how many it asks for in one frame. */
+    var made = 0; private set
+
     /** Best picture available right now: the wanted size, any other size, or the 32 px preview. */
-    fun any(key: Long): Bitmap? {
+    fun any(key: Long, unpack: Boolean = true): Bitmap? {
         cache.get(key)?.let { return it }
         val base = key and 3L.inv()
         for (t in XL downTo S) cache.get(base or t.toLong())?.let { return it }
         if (key and FIT.toLong() != 0L) return null
         val mk = key shr 3
         tiny.get(mk)?.let { return it }
-        return micro.get(mk)?.also { tiny.put(mk, it) }
+        if (!unpack) return null
+        return micro.get(mk)?.also { tiny.put(mk, it); made++ }
     }
 
     fun trim(all: Boolean) { if (all) { cache.evictAll(); tiny.evictAll() } else cache.trimToSize(10 shl 20) }
