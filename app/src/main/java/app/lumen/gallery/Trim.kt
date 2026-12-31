@@ -17,7 +17,7 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
     private val tex = TextureView(a).apply { isOpaque = false }   // an opaque layer does not refresh inside the glass host
     private val bar = Bar()
     private var mp: MediaPlayer? = null; private var busy = false; private var mute = false
-    private var ms = ms; private var ready = false; private var startPending = false; private var vw = 0; private var vh = 0
+    private var ms = ms; private var ready = false; private var startPending = false; private var wantPlay = false; private var vw = 0; private var vh = 0
     private val label = a.text("", 15f, face = Ui.medium).apply { gravity = Gravity.CENTER }
     private val cancel = GlassButton(a, R.drawable.i_close, "Cancel") { if (!busy) close() }
     private val done = GlassButton(a, R.drawable.i_check, "Save as new clip") { save() }.apply { tint = Ui.YELLOW; set(R.drawable.i_check, Color.BLACK) }
@@ -26,7 +26,7 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
 
     init {
         setBackgroundColor(Color.BLACK); backdrop = Color.BLACK
-        content.addView(tex); addView(content, lp(MATCH, MATCH))
+        addView(content, lp(MATCH, MATCH)); addView(tex, lp(MATCH, MATCH))
         for (v in listOf(cancel, done, play, sound, bar, label)) addView(v)
         Ui.dark = wasDark
         tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -49,7 +49,7 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
 
     private fun open(s: Surface) {
         val p = MediaPlayer(); mp = p
-        ready = false; startPending = false; vw = 0; vh = 0
+        ready = false; startPending = false; wantPlay = false; vw = 0; vh = 0
         runCatching {
             p.setDataSource(a, uri); p.setSurface(s)
             p.setOnPreparedListener {
@@ -59,12 +59,14 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
                 if (it.duration > 0) { ms = it.duration; text(); bar.invalidate() }
                 vw = it.videoWidth; vh = it.videoHeight
                 fitTransform()
-                icons(); it.seekTo(0, MediaPlayer.SEEK_CLOSEST)
+                if (wantPlay) { wantPlay = false; startAt((bar.a0 * ms).toLong(), (bar.b * ms).toLong()) }
+                icons()
             }
             p.setOnSeekCompleteListener {
-                if (mp === it && startPending) { startPending = false; it.start(); icons(); removeCallbacks(tick); post(tick) }
+                if (mp === it && startPending) { startPending = false; runCatching { it.start(); removeCallbacks(tick); post(tick) }.onFailure { icons() }; icons() }
             }
-            p.setOnCompletionListener { if (mp === it) { startPending = false; removeCallbacks(tick); icons() } }
+            p.setOnCompletionListener { if (mp === it) { startPending = false; wantPlay = false; removeCallbacks(tick); icons() } }
+            p.setOnErrorListener { _, _, _ -> if (mp === p) { startPending = false; wantPlay = false; removeCallbacks(tick); icons(); Popup.toast(this, "Cannot play this video") }; true }
             p.prepareAsync()
         }.onFailure { Popup.toast(this, "Cannot play this video") }
     }
@@ -75,23 +77,33 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
         tex.setTransform(Matrix().apply { setScale(vw * k / tex.width, vh * k / tex.height, tex.width / 2f, tex.height / 2f) })
     }
 
-    private fun icons() { val v = if (mute) 0f else 1f; runCatching { mp?.setVolume(v, v) }; sound.set(if (mute) R.drawable.i_mute else R.drawable.i_sound, Color.WHITE); val playing = ready && (startPending || runCatching { mp?.isPlaying }.getOrNull() == true); play.set(if (playing) R.drawable.i_pause else R.drawable.i_play, Color.WHITE) }
-    private fun toggle() {
+    private fun icons() { val v = if (mute) 0f else 1f; runCatching { mp?.setVolume(v, v) }; sound.set(if (mute) R.drawable.i_mute else R.drawable.i_sound, Color.WHITE); val playing = wantPlay || (ready && (startPending || runCatching { mp?.isPlaying }.getOrNull() == true)); play.set(if (playing) R.drawable.i_pause else R.drawable.i_play, Color.WHITE) }
+    private fun startAt(a: Long, b: Long) {
         val p = mp ?: return
-        if (!ready) return
-        if (p.isPlaying) { p.pause(); startPending = false; removeCallbacks(tick); icons(); return }
-        if (startPending) { startPending = false; icons(); return }
-        val a = (bar.a0 * ms).toLong(); val b = (bar.b * ms).toLong()
         if (p.currentPosition >= b - 60 || p.currentPosition < a - 60) {
             // Seeking is asynchronous: wait for it before starting, otherwise the progress tick sees the old end position and pauses at once.
             startPending = true; bar.head = bar.a0; bar.invalidate()
             runCatching { p.seekTo(a, MediaPlayer.SEEK_CLOSEST) }.onFailure { startPending = false }
         } else runCatching { p.start(); removeCallbacks(tick); post(tick) }.onFailure { startPending = false }
-        icons()
     }
-    private val tick = object : Runnable { override fun run() { val p = mp ?: return; if (!ready || startPending || !p.isPlaying) return; val pos = p.currentPosition; bar.head = (pos / ms.toFloat()).coerceIn(0f, 1f); bar.invalidate(); if (pos >= bar.b * ms || !p.isPlaying) { p.pause(); icons() } else postDelayed(this, 33) } }
+    private fun toggle() {
+        val p = mp ?: return
+        if (!ready) { wantPlay = !wantPlay; icons(); return }
+        if (p.isPlaying) { p.pause(); startPending = false; wantPlay = false; removeCallbacks(tick); icons(); return }
+        if (startPending) return   // already seeking to the clip start; keep the request instead of cancelling it
+        if (wantPlay) { wantPlay = false; icons(); return }
+        startAt((bar.a0 * ms).toLong(), (bar.b * ms).toLong()); icons()
+    }
+    private val tick = object : Runnable { override fun run() {
+        val p = mp ?: return
+        if (!ready || startPending || !p.isPlaying) return
+        val dur = p.duration.takeIf { it > 0 } ?: ms
+        if (dur > 0 && p.currentPosition >= bar.b * dur) { p.pause(); icons(); return }
+        if (dur > 0) { bar.head = (p.currentPosition / dur.toFloat()).coerceIn(0f, 1f); bar.invalidate() }
+        postDelayed(this, 33)
+    } }
     private fun text() { label.text = Dates.dur(((bar.b - bar.a0) * ms).toInt()) }
-    override fun gone() { startPending = false; runCatching { mp?.pause() }; removeCallbacks(tick) }
+    override fun gone() { startPending = false; wantPlay = false; runCatching { mp?.pause() }; removeCallbacks(tick) }
     override fun back() = busy
 
     private fun save() {
@@ -161,7 +173,7 @@ class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
             val f = ((e.x - hw) / (width - 2 * hw)).coerceIn(0f, 1f); val gap = maxOf(.02f, 500f / maxOf(ms, 1)).coerceAtMost(1f)
             val up = e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { val g = if (abs(e.x - (x(a0) - hw / 2)) < dp(24f)) 1 else if (abs(e.x - (x(b) + hw / 2)) < dp(24f)) 2 else 3; grab = g; startPending = false; runCatching { mp?.pause() }; removeCallbacks(tick); icons() }
+                MotionEvent.ACTION_DOWN -> { val g = if (abs(e.x - (x(a0) - hw / 2)) < dp(24f)) 1 else if (abs(e.x - (x(b) + hw / 2)) < dp(24f)) 2 else 3; grab = g; startPending = false; wantPlay = false; runCatching { mp?.pause() }; removeCallbacks(tick); icons() }
                 MotionEvent.ACTION_MOVE -> {}
             }
             if (grab != 0) when (grab) { 1 -> { a0 = f.coerceIn(0f, maxOf(0f, b - gap)); head = a0 }; 2 -> { b = f.coerceIn(minOf(1f, a0 + gap), 1f); head = b }; 3 -> head = f.coerceIn(a0, b) }
