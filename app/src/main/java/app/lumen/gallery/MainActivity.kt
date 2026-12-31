@@ -54,6 +54,7 @@ class MainActivity : Activity() {
     private var results = HashMap<Int, (Int) -> Unit>(); private var nextCode = 10
     private var loadedGen = -1L
     private var started = false
+    private var pendingEdit: Uri? = null
 
     private val observer = object : ContentObserver(main) {
         override fun onChange(self: Boolean) { main.removeCallbacks(refresh); main.postDelayed(refresh, 350) }
@@ -83,12 +84,31 @@ class MainActivity : Activity() {
             override fun onBackInvoked() { sliding = null; goBack() }
         })
         picking = intent.action == Intent.ACTION_PICK
+        val editUri = if (intent.action == Intent.ACTION_EDIT) intent.data else null
+        pendingEdit = editUri
         val viewUri = intent.data?.takeIf { intent.action == Intent.ACTION_VIEW || intent.action == "com.android.camera.action.REVIEW" }
         when {
+            editUri != null && !allowed() -> push(Welcome(this), false)
+            editUri != null -> begin()
             viewUri != null -> openExternal(viewUri, intent.type)
             allowed() -> begin()
             else -> push(Welcome(this), false)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent); setIntent(intent)
+        val editUri = if (intent.action == Intent.ACTION_EDIT) intent.data else null
+        if (editUri != null) {
+            if (allowed()) openEditExternal(editUri) else { pendingEdit = editUri; push(Welcome(this), false) }
+        }
+    }
+
+    /** The system screenshot preview (and other apps) send ACTION_EDIT: open the photo straight in the editor. */
+    private fun openEditExternal(uri: Uri) {
+        pendingEdit = null
+        val id = if (uri.authority == MediaStore.AUTHORITY) runCatching { android.content.ContentUris.parseId(uri) }.getOrDefault(-1L) else -1L
+        push(Editor(this, uri, id) { reload(true); finish() }, false)
     }
 
     private fun hasPopup(s: Screen) = (0 until s.childCount).any { s.getChildAt(it).getTag(0x7f00aaaa) == true }
@@ -125,6 +145,7 @@ class MainActivity : Activity() {
         if (picking) Popup.toast(home, "Choose a photo")
         contentResolver.registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer)
         reload()
+        pendingEdit?.let { openEditExternal(it) }
     }
 
     private fun openExternal(uri: Uri, type: String?) {

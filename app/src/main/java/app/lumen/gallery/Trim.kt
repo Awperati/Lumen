@@ -9,7 +9,7 @@ import java.nio.ByteBuffer
 import kotlin.math.abs
 
 /** Cuts a video without re-encoding it: the chosen stretch is copied as is, so it is quick and loses no quality. */
-class Trim(a: MainActivity, private val uri: Uri, private val ms: Int) : Screen(a) {
+class Trim(a: MainActivity, private val uri: Uri, ms: Int) : Screen(a) {
     override val slides = false
     override val lightBars = false
     private val wasDark = Ui.dark.also { Ui.dark = true }
@@ -17,6 +17,7 @@ class Trim(a: MainActivity, private val uri: Uri, private val ms: Int) : Screen(
     private val tex = TextureView(a).apply { isOpaque = false }   // an opaque layer does not refresh inside the glass host
     private val bar = Bar()
     private var mp: MediaPlayer? = null; private var busy = false; private var mute = false
+    private var ms = ms; private var ready = false; private var startPending = false; private var vw = 0; private var vh = 0
     private val label = a.text("", 15f, face = Ui.medium).apply { gravity = Gravity.CENTER }
     private val cancel = GlassButton(a, R.drawable.i_close, "Cancel") { if (!busy) close() }
     private val done = GlassButton(a, R.drawable.i_check, "Save as new clip") { save() }.apply { tint = Ui.YELLOW; set(R.drawable.i_check, Color.BLACK) }
@@ -30,7 +31,7 @@ class Trim(a: MainActivity, private val uri: Uri, private val ms: Int) : Screen(
         Ui.dark = wasDark
         tex.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = open(Surface(s))
-            override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) { fitTransform() }
             override fun onSurfaceTextureDestroyed(s: SurfaceTexture): Boolean { mp?.release(); mp = null; return true }
             override fun onSurfaceTextureUpdated(s: SurfaceTexture) {}
         }
@@ -48,23 +49,49 @@ class Trim(a: MainActivity, private val uri: Uri, private val ms: Int) : Screen(
 
     private fun open(s: Surface) {
         val p = MediaPlayer(); mp = p
+        ready = false; startPending = false; vw = 0; vh = 0
         runCatching {
             p.setDataSource(a, uri); p.setSurface(s)
             p.setOnPreparedListener {
-                val k = minOf(tex.width / it.videoWidth.coerceAtLeast(1).toFloat(), tex.height / it.videoHeight.coerceAtLeast(1).toFloat())
-                tex.setTransform(Matrix().apply { setScale(it.videoWidth * k / tex.width, it.videoHeight * k / tex.height, tex.width / 2f, tex.height / 2f) })
+                if (mp !== it) return@setOnPreparedListener
+                ready = true
+                // MediaStore can report a stale or rounded duration; the player knows the real length.
+                if (it.duration > 0) { ms = it.duration; text(); bar.invalidate() }
+                vw = it.videoWidth; vh = it.videoHeight
+                fitTransform()
                 icons(); it.seekTo(0, MediaPlayer.SEEK_CLOSEST)
             }
-            p.setOnCompletionListener { icons() }
+            p.setOnSeekCompleteListener {
+                if (mp === it && startPending) { startPending = false; it.start(); icons(); removeCallbacks(tick); post(tick) }
+            }
+            p.setOnCompletionListener { if (mp === it) { startPending = false; removeCallbacks(tick); icons() } }
             p.prepareAsync()
         }.onFailure { Popup.toast(this, "Cannot play this video") }
     }
 
-    private fun icons() { val v = if (mute) 0f else 1f; runCatching { mp?.setVolume(v, v) }; sound.set(if (mute) R.drawable.i_mute else R.drawable.i_sound, Color.WHITE); play.set(if (runCatching { mp?.isPlaying }.getOrNull() == true) R.drawable.i_pause else R.drawable.i_play, Color.WHITE) }
-    private fun toggle() { val p = mp ?: return; if (p.isPlaying) p.pause() else { if (p.currentPosition >= bar.b * ms - 60 || p.currentPosition < bar.a0 * ms - 60) p.seekTo((bar.a0 * ms).toLong(), MediaPlayer.SEEK_CLOSEST); p.start(); post(tick) }; icons() }
-    private val tick = object : Runnable { override fun run() { val p = mp ?: return; if (!p.isPlaying) return icons(); bar.head = p.currentPosition / ms.toFloat(); bar.invalidate(); if (bar.head >= bar.b) { p.pause(); icons() } else postDelayed(this, 33) } }
+    private fun fitTransform() {
+        if (vw <= 0 || vh <= 0 || tex.width == 0 || tex.height == 0) return
+        val k = minOf(tex.width / vw.toFloat(), tex.height / vh.toFloat())
+        tex.setTransform(Matrix().apply { setScale(vw * k / tex.width, vh * k / tex.height, tex.width / 2f, tex.height / 2f) })
+    }
+
+    private fun icons() { val v = if (mute) 0f else 1f; runCatching { mp?.setVolume(v, v) }; sound.set(if (mute) R.drawable.i_mute else R.drawable.i_sound, Color.WHITE); val playing = ready && (startPending || runCatching { mp?.isPlaying }.getOrNull() == true); play.set(if (playing) R.drawable.i_pause else R.drawable.i_play, Color.WHITE) }
+    private fun toggle() {
+        val p = mp ?: return
+        if (!ready) return
+        if (p.isPlaying) { p.pause(); startPending = false; removeCallbacks(tick); icons(); return }
+        if (startPending) { startPending = false; icons(); return }
+        val a = (bar.a0 * ms).toLong(); val b = (bar.b * ms).toLong()
+        if (p.currentPosition >= b - 60 || p.currentPosition < a - 60) {
+            // Seeking is asynchronous: wait for it before starting, otherwise the progress tick sees the old end position and pauses at once.
+            startPending = true; bar.head = bar.a0; bar.invalidate()
+            runCatching { p.seekTo(a, MediaPlayer.SEEK_CLOSEST) }.onFailure { startPending = false }
+        } else runCatching { p.start(); removeCallbacks(tick); post(tick) }.onFailure { startPending = false }
+        icons()
+    }
+    private val tick = object : Runnable { override fun run() { val p = mp ?: return; if (!ready || startPending || !p.isPlaying) return; val pos = p.currentPosition; bar.head = (pos / ms.toFloat()).coerceIn(0f, 1f); bar.invalidate(); if (pos >= bar.b * ms || !p.isPlaying) { p.pause(); icons() } else postDelayed(this, 33) } }
     private fun text() { label.text = Dates.dur(((bar.b - bar.a0) * ms).toInt()) }
-    override fun gone() { runCatching { mp?.pause() }; removeCallbacks(tick) }
+    override fun gone() { startPending = false; runCatching { mp?.pause() }; removeCallbacks(tick) }
     override fun back() = busy
 
     private fun save() {
@@ -132,13 +159,16 @@ class Trim(a: MainActivity, private val uri: Uri, private val ms: Int) : Screen(
         }
         override fun onTouchEvent(e: MotionEvent): Boolean {
             val f = ((e.x - hw) / (width - 2 * hw)).coerceIn(0f, 1f); val gap = maxOf(.02f, 500f / maxOf(ms, 1)).coerceAtMost(1f)
+            val up = e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { grab = if (abs(e.x - (x(a0) - hw / 2)) < dp(24f)) 1 else if (abs(e.x - (x(b) + hw / 2)) < dp(24f)) 2 else 3; runCatching { mp?.pause() }; icons() }
+                MotionEvent.ACTION_DOWN -> { val g = if (abs(e.x - (x(a0) - hw / 2)) < dp(24f)) 1 else if (abs(e.x - (x(b) + hw / 2)) < dp(24f)) 2 else 3; grab = g; startPending = false; runCatching { mp?.pause() }; removeCallbacks(tick); icons() }
                 MotionEvent.ACTION_MOVE -> {}
-                else -> { grab = 0; return true }
             }
-            when (grab) { 1 -> { a0 = f.coerceIn(0f, maxOf(0f, b - gap)); head = a0 }; 2 -> { b = f.coerceIn(minOf(1f, a0 + gap), 1f); head = b }; 3 -> head = f.coerceIn(a0, b) }
-            runCatching { mp?.seekTo((head * ms).toLong(), MediaPlayer.SEEK_CLOSEST) }; text(); invalidate(); return true
+            if (grab != 0) when (grab) { 1 -> { a0 = f.coerceIn(0f, maxOf(0f, b - gap)); head = a0 }; 2 -> { b = f.coerceIn(minOf(1f, a0 + gap), 1f); head = b }; 3 -> head = f.coerceIn(a0, b) }
+            // Keyframes are enough while dragging; decode the exact frame once the finger lifts.
+            runCatching { mp?.seekTo((head * ms).toLong(), if (up) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC) }; text(); invalidate()
+            if (up) { grab = 0; return true }
+            return true
         }
     }
 }
